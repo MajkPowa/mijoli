@@ -1,14 +1,14 @@
-# Mijoli — e-shop preview
+# Mijoli
 
-Animated, responsive Czech storefront with 46 products, catalog search, filters, product details, favorites, a persistent cart, and a three-step demo checkout.
+Czech storefront with 46 products, search, filters, favorites, a persistent cart and a three-step checkout.
 
 **Primary website:** https://www.mijoli.com/
 
 The custom domain was connected and verified over HTTPS on 2 November 2026. Both `mijoli.com` and `www.mijoli.com` have a valid certificate, and HTTPS enforcement is enabled. The previous address, `https://majkpowa.github.io/mijoli/`, redirects to the custom domain while it is configured and is not an independent fallback. Configuration, validation and rollback are recorded in [the deployment note](docs/custom-domain-deployment.md).
 
-This is a design preview. Checkout does not submit orders or process payments. Product prices and availability are a snapshot of the source catalog, not a live inventory feed.
+Checkout reads its current availability, payment methods and delivery fees from the Mijoli order service. When the merchant opens sales, the service validates the order and returns its order number. Card payments require a separate gateway. Product prices and availability come from the published catalog.
 
-The custom checkout on `www.mijoli.com` offers two Zásilkovna services in the Czech Republic. Home delivery collects a street address, city and postcode. For pickup points and Z-BOXes the customer chooses a destination in [Packeta’s official widget](https://docs.packeta.com/docs/pudo-delivery/widget/), using the public `packeta-widget-key` in `dist/index.html`. The selected destination stays in memory for the order review. Both services show the product subtotal while customer shipping prices are pending. The cart and checkout use [Zásilkovna’s official Czech logo](https://www.zasilkovna.cz/pro-media).
+The customer chooses delivery to a Czech address or selects a pickup point or Z-BOX on the official Packeta map. Checkout shows all charges before the customer submits a binding order. [Packeta widget](https://docs.packeta.com/docs/pudo-delivery/widget/) · [Zásilkovna logo](https://www.zasilkovna.cz/pro-media)
 
 ## Run locally
 

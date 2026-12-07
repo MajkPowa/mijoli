@@ -399,3 +399,20 @@ body { font-size:var(--text-md); font-optical-sizing:auto; }
 @media(max-width:480px) {
   .checkout-payments { grid-template-columns:minmax(0,1fr); gap:var(--space-2); }
 }
+
+.order-consent {
+  display:grid;
+  justify-items:start;
+  gap:var(--space-2);
+  margin-block:var(--space-4);
+  font-size:var(--text-sm);
+  line-height:1.55;
+}
+.order-consent p { margin:0; }
+.order-consent label { display:flex; align-items:center; gap:var(--space-2); min-height:var(--target-size); }
+.order-consent input { flex:none; width:20px; height:20px; accent-color:var(--color-brand); }
+.order-consent a,.cart-summary .demo-note a { text-decoration:underline; text-underline-offset:.18em; }
+#order-status:not(:empty) { padding:var(--space-3); background:var(--surface-subtle); border-radius:var(--radius-field); line-height:1.5; overflow-wrap:anywhere; }
+.order-receipt { overflow-wrap:anywhere; }
+.order-receipt .summary-row { text-align:left; }
+.order-receipt .bank-instructions { text-align:left; white-space:pre-line; }

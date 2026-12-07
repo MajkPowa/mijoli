@@ -2,7 +2,8 @@
 const $ = (q, root = document) => root.querySelector(q);
 const $$ = (q, root = document) => [...root.querySelectorAll(q)];
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const money = value => new Intl.NumberFormat('cs-CZ', {style:'currency',currency:'CZK',maximumFractionDigits:0}).format(value);
+const currencyFormat = new Intl.NumberFormat('cs-CZ',{style:'currency',currency:'CZK',minimumFractionDigits:0,maximumFractionDigits:2});
+const money = value => currencyFormat.format(value);
 const normalize = value => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 // Directional icons use inline paths so mobile font and sprite caches cannot affect them.
 const directionalPaths = {
@@ -47,10 +48,87 @@ const scrollBehavior = reducedMotion ? 'auto' : 'smooth';
 let cart = storage.get('mijoli-cart-v1', []), favorites = storage.get('mijoli-favorites-v1', []);
 if(!Array.isArray(cart)) cart=[];
 if(!Array.isArray(favorites)) favorites=[];
+let shopConfig = null;
+let shopMode = 'loading';
+let orderBusy = false;
+let previousAttempt = null;
+const paymentNames = {cod:'Dobírka',transfer:'Bankovní převod',card:'Platba kartou'};
+const codLimit = 20000;
+const attemptStorageKey = 'mijoli-order-attempt-v1';
+
 function newCheckout(){
-  return {step:1, fields:{}, shipping:'address', payment:'transfer', packetaPoint:null};
+  return {step:1, fields:{}, shipping:'address', payment:shopConfig?.payments[0].id || 'transfer',
+    packetaPoint:null, quote:null, uncertain:false, attemptBody:null};
 }
 let checkout = newCheckout();
+
+function validPrice(value){
+  return typeof value==='number' && value>=0 && Number.isSafeInteger(Math.round(value*100)) &&
+    Math.abs(Math.round(value*100)-value*100)<0.000001;
+}
+
+function legalUrl(value){
+  if(typeof value!=='string' || !value.trim())throw new Error('Missing document');
+  const url = new URL(value,location.origin);
+  const official = ['www.mijoli.com','mijoli.com'].includes(url.hostname) && url.protocol==='https:';
+  if(url.origin!==location.origin && !official || !['https:','http:'].includes(url.protocol) ||
+     url.username || url.password)throw new Error('Invalid document');
+  return url.href;
+}
+
+function merchantConfig(data,base){
+  if(data?.acceptingOrders!==true || !validPrice(data.shipping?.address) || !validPrice(data.shipping?.packeta) ||
+     typeof data.merchantName!=='string' || !data.merchantName.trim() || !Array.isArray(data.payments) ||
+     !data.payments.length || !data.payments.every(p=>p && ['cod','transfer'].includes(p.id) && validPrice(p.fee)) ||
+     new Set(data.payments.map(p=>p.id)).size!==data.payments.length)throw new Error('Invalid shop configuration');
+  return {base, shipping:data.shipping, payments:data.payments, merchantName:data.merchantName.trim(),
+    termsUrl:legalUrl(data.termsUrl),privacyUrl:legalUrl(data.privacyUrl)};
+}
+
+function rememberAttempt(record){
+  previousAttempt = record;
+  try{
+    if(record)sessionStorage.setItem(attemptStorageKey,JSON.stringify(record));
+    else sessionStorage.removeItem(attemptStorageKey);
+  }catch{/* Retries in this tab still use the in-memory request ID. */}
+}
+
+async function loadShopConfig(){
+  let wasLive = false;
+  try{
+    const saved = JSON.parse(sessionStorage.getItem(attemptStorageKey));
+    if(saved && /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(saved.id) &&
+       /^[\da-f]{64}$/i.test(saved.signature))previousAttempt = saved;
+    wasLive = sessionStorage.getItem('mijoli-live-shop')==='1';
+  }catch{/* The shop can run without browser storage. */}
+  const endpoint = $('meta[name="mijoli-orders-api"]')?.content.trim();
+  shopMode = endpoint || wasLive || previousAttempt ? 'unavailable' : 'demo';
+  if(endpoint){
+    try{
+      const base = new URL(endpoint,location.origin);
+      if((base.protocol!=='https:' && !(base.origin===location.origin && ['localhost','127.0.0.1'].includes(base.hostname))) ||
+         base.username || base.password || base.search || base.hash || !crypto.subtle || !crypto.randomUUID)throw new Error('Invalid endpoint');
+      const root = base.href.replace(/\/+$/,'');
+      const response = await fetch(root+'/config',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(8000)});
+      if(!response.ok)throw new Error('Configuration unavailable');
+      shopConfig = merchantConfig(await response.json(),root);
+      shopMode = 'live';
+      checkout.payment = shopConfig.payments[0].id;
+      try{sessionStorage.setItem('mijoli-live-shop','1');}catch{}
+    }catch{/* A configured store cannot take orders without current fees and merchant terms. */}
+  }
+  $$('[data-demo-only]').forEach(element=>{element.hidden = shopMode!=='demo';});
+  if(shopConfig){
+    for(const [id,url] of [['footer-terms',shopConfig.termsUrl],['footer-privacy',shopConfig.privacyUrl]]){
+      const link = document.getElementById(id);
+      link.href = url;
+      link.hidden = false;
+    }
+    $('#checkout-faq').textContent = 'Přidejte produkty do košíku, zvolte doručení a platbu. Před odesláním uvidíte celkovou cenu. Přijetí objednávky potvrdíme číslem objednávky.';
+  }else if(shopMode==='unavailable'){
+    $('#checkout-faq').textContent = 'Objednávky se momentálně nepřijímají. Kontaktujte nás na info@mijoli.com.';
+  }
+}
 const byId = id => products.find(p => p.id === Number(id));
 const cartTotal = () => cart.reduce((sum,item) => sum + (byId(item.id)?.price || 0) * item.qty,0);
 const cartCount = () => cart.reduce((sum,item) => sum + item.qty,0);
@@ -85,6 +163,7 @@ function openDialog(id){
 }
 function closeDialog(button){
   const dialog=button.closest('dialog');if(!dialog)return;
+  if(dialog.id==='checkout-dialog' && orderBusy)return;
   const returnTo=dialog.dataset.returnTo;delete dialog.dataset.returnTo;dialog.close();
   if(returnTo){openDialog(returnTo);if(returnTo==='search-dialog')$('#search-input').focus();}
   else if(dialog._opener?.isConnected)dialog._opener.focus({preventScroll:true});
@@ -175,13 +254,13 @@ function openProduct(id, collection=null){
   if(!detailCollection.some(item=>item.id===p.id))detailCollection=[p,...detailCollection];
   detailId=p.id;detailQty=1;
   const list=detailCollection, index=list.findIndex(item=>item.id===p.id);
-  $('#product-detail').innerHTML=`<button class="icon-button favorite-toggle detail-favorite" data-action="favorite" data-id="${p.id}" aria-label="Uložit do oblíbených: ${esc(p.name)}" aria-pressed="${favorites.includes(p.id)}">${icon('heart')}</button><div class="product-detail-layout"><div class="detail-image"><img src="${esc(p.image)}" alt="${esc(p.fullName)}"><div class="detail-pager"><button class="icon-button" data-action="detail-prev" aria-label="Předchozí produkt v detailu" ${index<=0?'disabled':''}>${icon('arrow-left')}</button><span>${String(Math.max(0,index)+1).padStart(2,'0')} / ${String(list.length||1).padStart(2,'0')}</span><button class="icon-button" data-action="detail-next" aria-label="Další produkt v detailu" ${index<0||index>=list.length-1?'disabled':''}>${icon('arrow-right')}</button></div></div><div class="detail-copy"><p class="eyebrow">${esc(p.brand)} / ${esc(labels[p.category]||'Další péče')}</p><h2 id="detail-title">${esc(p.name)}</h2><p class="detail-package">${esc(p.package)}</p><span class="product-availability ${p.inStock?'':'unavailable'}">${icon(p.inStock?'check':'info')}${p.inStock?'Skladem v obchodě Mijoli':'Momentálně nedostupné'}</span><p class="detail-description">${esc(p.shortDescription||p.description)}</p><div class="detail-facts"><div>${icon('flask')}<span>Úplné složení<small>V detailu níže</small></span></div><div>${icon('ritual')}<span>Vaše tempo<small>Jasné použití</small></span></div></div><p class="detail-price">${money(p.price)}</p><div class="detail-add-row"><div class="quantity-control" aria-label="Počet kusů"><button data-action="detail-minus" aria-label="Snížit množství" disabled>${icon('minus')}</button><span class="detail-qty" aria-live="polite">1</span><button data-action="detail-plus" aria-label="Zvýšit množství">${icon('plus')}</button></div><button class="button button-dark" data-action="detail-add" ${p.inStock?'':'disabled'}>${p.inStock?'Přidat do košíku':'Není skladem'} ${icon('bag')}</button></div><div class="detail-accordion"><details><summary>${icon('leaf')}O produktu ${icon('plus','accordion-icon')}</summary><p>${esc(p.description||p.shortDescription)}</p></details><details><summary>${icon('flask')}Složení ${icon('plus','accordion-icon')}</summary><p>${esc(p.ingredients||'Úplné složení najdete v aktuálním detailu produktu v obchodě Mijoli.')}</p></details><details><summary>${icon('ritual')}Doporučené užívání ${icon('plus','accordion-icon')}</summary><p>${esc(p.use||'Řiďte se dávkováním na obalu výrobku. Úplné informace najdete v obchodě Mijoli.')}</p></details><details><summary>${icon('info')}Upozornění a skladování ${icon('plus','accordion-icon')}</summary><p>${esc([p.warning,p.storage].filter(Boolean).join('\n\n')||'Před použitím si přečtěte informace na obalu.')}</p></details></div><a class="detail-source" href="${esc(p.url)}" target="_blank" rel="noopener">Úplné informace a skutečný nákup v obchodě Mijoli ${icon('arrow-up-right')}</a><small class="detail-source" style="text-decoration:none">${p.imageMissing?'Fotografie produktu zatím není ve zdrojovém katalogu. ':''}Ceny a dostupnost převzaty ze Shoptetu. Náhled neodesílá objednávky.</small></div></div><div class="detail-mobile-bar"><div><span class="detail-mobile-price">${money(p.price)}</span><span class="detail-mobile-price-note">Cena za balení</span></div><div class="quantity-control" aria-label="Počet kusů"><button data-action="detail-minus" aria-label="Snížit množství" disabled>${icon('minus')}</button><span class="detail-qty" aria-live="polite">1</span><button data-action="detail-plus" aria-label="Zvýšit množství">${icon('plus')}</button></div><button class="button button-dark" data-action="detail-add" ${p.inStock?'':'disabled'}>${icon('bag')}${p.inStock?'Přidat do košíku':'Momentálně nedostupné'}${icon('arrow-right')}</button></div>`;
+  $('#product-detail').innerHTML=`<button class="icon-button favorite-toggle detail-favorite" data-action="favorite" data-id="${p.id}" aria-label="Uložit do oblíbených: ${esc(p.name)}" aria-pressed="${favorites.includes(p.id)}">${icon('heart')}</button><div class="product-detail-layout"><div class="detail-image"><img src="${esc(p.image)}" alt="${esc(p.fullName)}"><div class="detail-pager"><button class="icon-button" data-action="detail-prev" aria-label="Předchozí produkt v detailu" ${index<=0?'disabled':''}>${icon('arrow-left')}</button><span>${String(Math.max(0,index)+1).padStart(2,'0')} / ${String(list.length||1).padStart(2,'0')}</span><button class="icon-button" data-action="detail-next" aria-label="Další produkt v detailu" ${index<0||index>=list.length-1?'disabled':''}>${icon('arrow-right')}</button></div></div><div class="detail-copy"><p class="eyebrow">${esc(p.brand)} / ${esc(labels[p.category]||'Další péče')}</p><h2 id="detail-title">${esc(p.name)}</h2><p class="detail-package">${esc(p.package)}</p><span class="product-availability ${p.inStock?'':'unavailable'}">${icon(p.inStock?'check':'info')}${p.inStock?'Skladem v obchodě Mijoli':'Momentálně nedostupné'}</span><p class="detail-description">${esc(p.shortDescription||p.description)}</p><div class="detail-facts"><div>${icon('flask')}<span>Úplné složení<small>V detailu níže</small></span></div><div>${icon('ritual')}<span>Vaše tempo<small>Jasné použití</small></span></div></div><p class="detail-price">${money(p.price)}</p><div class="detail-add-row"><div class="quantity-control" aria-label="Počet kusů"><button data-action="detail-minus" aria-label="Snížit množství" disabled>${icon('minus')}</button><span class="detail-qty" aria-live="polite">1</span><button data-action="detail-plus" aria-label="Zvýšit množství">${icon('plus')}</button></div><button class="button button-dark" data-action="detail-add" ${p.inStock?'':'disabled'}>${p.inStock?'Přidat do košíku':'Není skladem'} ${icon('bag')}</button></div><div class="detail-accordion"><details><summary>${icon('leaf')}O produktu ${icon('plus','accordion-icon')}</summary><p>${esc(p.description||p.shortDescription)}</p></details><details><summary>${icon('flask')}Složení ${icon('plus','accordion-icon')}</summary><p>${esc(p.ingredients||'Úplné složení najdete v aktuálním detailu produktu v obchodě Mijoli.')}</p></details><details><summary>${icon('ritual')}Doporučené užívání ${icon('plus','accordion-icon')}</summary><p>${esc(p.use||'Řiďte se dávkováním na obalu výrobku. Úplné informace najdete v obchodě Mijoli.')}</p></details><details><summary>${icon('info')}Upozornění a skladování ${icon('plus','accordion-icon')}</summary><p>${esc([p.warning,p.storage].filter(Boolean).join('\n\n')||'Před použitím si přečtěte informace na obalu.')}</p></details></div>${p.imageMissing?'<small class="detail-source">Fotografie produktu se připravuje.</small>':''}</div></div><div class="detail-mobile-bar"><div><span class="detail-mobile-price">${money(p.price)}</span><span class="detail-mobile-price-note">Cena za balení</span></div><div class="quantity-control" aria-label="Počet kusů"><button data-action="detail-minus" aria-label="Snížit množství" disabled>${icon('minus')}</button><span class="detail-qty" aria-live="polite">1</span><button data-action="detail-plus" aria-label="Zvýšit množství">${icon('plus')}</button></div><button class="button button-dark" data-action="detail-add" ${p.inStock?'':'disabled'}>${icon('bag')}${p.inStock?'Přidat do košíku':'Momentálně nedostupné'}${icon('arrow-right')}</button></div>`;
   if(!$('#product-dialog').open)openDialog('product-dialog');
   $('.product-detail-layout').scrollTop=0;updateCounters();
   $('#detail-live').textContent=`${p.name}, ${money(p.price)}, ${index+1} z ${list.length}.`;
   if(wasOpen&&['detail-next','detail-prev'].includes(pagerAction)){const same=$(`[data-action="${pagerAction}"]`);(same&&!same.disabled?same:$('.detail-pager button:not(:disabled)'))?.focus({preventScroll:true});}
 }
-function renderCart(){const root=$('#cart-content');if(!products.length){root.innerHTML='<p class="search-prompt">Načítáme váš košík…</p>';return;}if(!cart.length){root.innerHTML=`<div class="empty-state">${icon('bag')}<h3>Prostor pro něco dobrého.</h3><p>Váš košík je zatím prázdný.<br>Najděte si svůj každodenní rituál.</p><button class="button button-dark" data-action="continue-shopping">Objevit produkty ${icon('arrow-up-right')}</button></div>`;return;}root.innerHTML=`<div class="cart-items">${cart.map(item=>{const p=byId(item.id);return `<article class="cart-item"><button class="cart-item-image" data-action="product" data-id="${p.id}" aria-label="Detail ${esc(p.name)}"><img src="${esc(p.image)}" alt="${esc(p.name)}"></button><div><h3>${esc(p.name)}</h3><small>${esc(p.package)}</small><div class="quantity-control"><button data-action="cart-minus" data-id="${p.id}" aria-label="Snížit počet ${esc(p.name)}">${icon('minus')}</button><span>${item.qty}</span><button data-action="cart-plus" data-id="${p.id}" aria-label="Zvýšit počet ${esc(p.name)}" ${item.qty>=99?'disabled':''}>${icon('plus')}</button></div></div><div class="cart-item-end"><span>${money(p.price*item.qty)}</span><button class="cart-remove" data-action="remove" data-id="${p.id}" aria-label="Odebrat ${esc(p.name)}">Odebrat</button></div></article>`;}).join('')}</div><div class="cart-summary"><div class="summary-row"><span>Produkty (${cartCount()} ks)</span><span>${money(cartTotal())}</span></div><div class="cart-carrier" role="group" aria-label="Doručení Zásilkovnou">${carrierLogo}<span>Na adresu nebo na výdejní místo či do Z-BOXu.</span></div><div class="summary-row total"><strong>Mezisoučet</strong><strong>${money(cartTotal())}</strong></div><button class="button button-dark" data-action="checkout">Pokračovat k objednávce <span>${icon('arrow-up-right')}</span></button><p class="demo-note">Toto je náhled. Objednávku si můžete nezávazně vyzkoušet — nic se neodesílá a nic neplatíte.</p><button class="cart-continue" data-close>Ještě se porozhlédnout</button></div>`;}
+function renderCart(){const root=$('#cart-content');if(!products.length){root.innerHTML='<p class="search-prompt">Načítáme váš košík…</p>';return;}if(!cart.length){root.innerHTML=`<div class="empty-state">${icon('bag')}<h3>Prostor pro něco dobrého.</h3><p>Váš košík je zatím prázdný.<br>Najděte si svůj každodenní rituál.</p><button class="button button-dark" data-action="continue-shopping">Objevit produkty ${icon('arrow-up-right')}</button></div>`;return;}root.innerHTML=`<div class="cart-items">${cart.map(item=>{const p=byId(item.id);return `<article class="cart-item"><button class="cart-item-image" data-action="product" data-id="${p.id}" aria-label="Detail ${esc(p.name)}"><img src="${esc(p.image)}" alt="${esc(p.name)}"></button><div><h3>${esc(p.name)}</h3><small>${esc(p.package)}</small><div class="quantity-control"><button data-action="cart-minus" data-id="${p.id}" aria-label="Snížit počet ${esc(p.name)}">${icon('minus')}</button><span>${item.qty}</span><button data-action="cart-plus" data-id="${p.id}" aria-label="Zvýšit počet ${esc(p.name)}" ${item.qty>=99?'disabled':''}>${icon('plus')}</button></div></div><div class="cart-item-end"><span>${money(p.price*item.qty)}</span><button class="cart-remove" data-action="remove" data-id="${p.id}" aria-label="Odebrat ${esc(p.name)}">Odebrat</button></div></article>`;}).join('')}</div><div class="cart-summary"><div class="summary-row"><span>Produkty (${cartCount()} ks)</span><span>${money(cartTotal())}</span></div><div class="cart-carrier" role="group" aria-label="Doručení Zásilkovnou">${carrierLogo}<span>Na adresu nebo na výdejní místo či do Z-BOXu.</span></div><div class="summary-row total"><strong>Mezisoučet</strong><strong>${money(cartTotal())}</strong></div><button class="button button-dark" data-action="checkout" ${shopMode==='unavailable'?'disabled':''}>Pokračovat k objednávce <span>${icon('arrow-up-right')}</span></button>${cartCheckoutNote()}<button class="cart-continue" data-close>Ještě se porozhlédnout</button></div>`;}
 function searchProducts(){
   const query=$('#search-input').value.trim();
   const matches=searchMatches=products.filter(p=>queryMatches(p,query));
@@ -212,7 +291,7 @@ function packetaLocation(point){
 
 function readPacketaPoint(point){
   const text = value => typeof value==='string' ? value.trim() : '';
-  if(!point || point.error || !/^[1-9]\d*$/.test(String(point.id)) || !text(point.name) ||
+  if(!point || point.error || !/^[1-9]\d{0,9}$/.test(String(point.id)) || !text(point.name) ||
      text(point.country).toLowerCase()!=='cz' || point.carrierId ||
      (point.group && point.group!=='zbox')) return null;
   return {id:String(point.id), name:text(point.name), street:text(point.street),
@@ -269,6 +348,11 @@ async function openPacketaMap(){
     if(!dialog.open || packetaMapActive)return;
     packetaMapActive = true;
     const options = {country:'cz', language:'cs', vendors:packetaVendors};
+    if(shopConfig){
+      options.defaultPrice = shopConfig.shipping.packeta;
+      options.defaultCurrency = 'CZK';
+      options.cashOnDelivery = checkout.payment==='cod';
+    }
     widget.pick(key,point=>{
       packetaMapActive = false;
       const current = dialog.open && checkout.shipping==='packeta' && checkout.step===2;
@@ -301,8 +385,9 @@ $('#packeta-dialog').addEventListener('close',()=>{
 });
 
 function checkoutInput(name, label, autocomplete, {type='text', className='', attributes=''}={}){
+  const limits = {firstName:60,lastName:70,email:254,phone:32,street:120,city:80,zip:8};
   return `<label class="${className}">${label}
-    <input name="${name}" type="${type}" autocomplete="${autocomplete}" value="${esc(checkout.fields[name])}" required maxlength="${name==='email'?120:80}" ${attributes}>
+    <input name="${name}" type="${type}" autocomplete="${autocomplete}" value="${esc(checkout.fields[name])}" required maxlength="${limits[name]}" ${attributes}>
   </label>`;
 }
 
@@ -318,18 +403,20 @@ function checkoutContact(){
 
 function checkoutDelivery(){
   const home = checkout.shipping==='address';
+  const methods = shopConfig?.payments || [{id:'transfer',fee:0},{id:'card',fee:0}];
+  const payments = methods.map(({id,fee})=>`<label><input type="radio" name="payment" value="${id}" ${checkout.payment===id?'checked':''}><span>${paymentNames[id]}</span><b>${fee?money(fee):'Zdarma'}</b></label>`).join('');
   return `<form id="checkout-shipping-form">
     <div class="checkout-delivery-heading"><h3 id="checkout-delivery-label" class="checkout-subtitle">Doručení</h3>${carrierLogo}</div>
     <div class="checkout-options delivery-methods" role="radiogroup" aria-labelledby="checkout-delivery-label">
       <label class="delivery-method">
         <input type="radio" name="shipping" value="address" aria-controls="home-delivery" aria-label="Zásilkovna – doručení domů" ${home?'checked':''}>
         ${icon('home','delivery-method-icon')}
-        <span><strong>Doručení domů</strong><small>Na vaši adresu v Česku.</small></span>
+        <span><strong>Doručení domů</strong><small>Na vaši adresu v Česku.${shopConfig?' · '+money(shopConfig.shipping.address):''}</small></span>
       </label>
       <label class="delivery-method">
         <input type="radio" name="shipping" value="packeta" aria-controls="packeta-selection" aria-label="Zásilkovna – výdejní místo nebo Z-BOX" ${home?'':'checked'}>
         ${icon('box','delivery-method-icon')}
-        <span><strong>Výdejní místo nebo <span class="zbox-name">Z-BOX</span></strong><small>Místo si vyberete na mapě.</small></span>
+        <span><strong>Výdejní místo nebo <span class="zbox-name">Z-BOX</span></strong><small>Místo si vyberete na mapě.${shopConfig?' · '+money(shopConfig.shipping.packeta):''}</small></span>
       </label>
     </div>
     <section id="home-delivery" class="delivery-details" aria-labelledby="home-delivery-label" ${home?'':'hidden'}>
@@ -337,7 +424,7 @@ function checkoutDelivery(){
       <div class="checkout-form delivery-address-fields">
         ${checkoutInput('street','Ulice a číslo domu','shipping address-line1',{className:'delivery-address-street full',attributes:'pattern=".*[0-9].*" title="Uveďte adresu včetně čísla domu."'})}
         ${checkoutInput('city','Obec','shipping address-level2')}
-        ${checkoutInput('zip','PSČ','shipping postal-code',{attributes:'pattern="[0-9]{3} ?[0-9]{2}" title="Zadejte PSČ ve formátu 123 45." inputmode="numeric"'})}
+        ${checkoutInput('zip','PSČ','shipping postal-code',{attributes:'pattern="[1-7][0-9]{2} ?[0-9]{2}" title="Zadejte české PSČ ve formátu 123 45." inputmode="numeric"'})}
       </div>
       <p class="delivery-country">Země doručení · Česká republika</p>
     </section>
@@ -347,12 +434,12 @@ function checkoutDelivery(){
       <button id="packeta-open" type="button" class="button button-outline" data-action="packeta-open" aria-haspopup="dialog" aria-controls="packeta-dialog">Vybrat výdejní místo</button>
       <p id="packeta-status" role="status"></p>
     </section>
-    <p class="delivery-price-note">Cena dopravy zatím není stanovena.</p>
+    ${shopConfig?'':'<p class="delivery-price-note">Cena dopravy zatím není stanovena.</p>'}
     <h3 id="checkout-payment-label" class="checkout-subtitle">Způsob platby</h3>
     <div class="checkout-options checkout-payments" role="radiogroup" aria-labelledby="checkout-payment-label">
-      <label><input type="radio" name="payment" value="transfer" ${checkout.payment==='transfer'?'checked':''}><span>Bankovní převod</span><b>Zdarma</b></label>
-      <label><input type="radio" name="payment" value="card" ${checkout.payment==='card'?'checked':''}><span>Platba kartou</span><b>Zdarma</b></label>
+      ${payments}
     </div>
+    ${shopConfig?'<p id="payment-status" role="status"></p>':''}
     <div class="checkout-actions">
       <button type="button" class="text-link" data-action="checkout-back">${icon('arrow-left')} Kontakt</button>
       <button type="submit" class="button button-dark" data-action="checkout-next">Zkontrolovat objednávku <span>${icon('arrow-right')}</span></button>
@@ -367,12 +454,186 @@ function updateDeliveryMethod(){
   updatePacketaSelection();
 }
 
+function cartCheckoutNote(){
+  if(shopMode==='demo')return '<p class="demo-note">Ukázková objednávka. Objednávku si můžete vyzkoušet bez platby.</p>';
+  const help = previousAttempt ? ` Pokud potřebujete ověřit předchozí objednávku, napište na <a href="mailto:info@mijoli.com">info@mijoli.com</a> a uveďte kód ${esc(previousAttempt.id)}.` : '';
+  if(shopMode==='unavailable')return `<p class="demo-note" role="status">Objednávky se momentálně nepřijímají.${help}</p>`;
+  return help ? `<p class="demo-note" role="status">Přijetí předchozí objednávky se nepodařilo ověřit.${help}</p>` : '';
+}
+
+function savedCartItems(){
+  const saved = storage.get('mijoli-cart-v1',cart);
+  const items = Array.isArray(saved) ? saved : cart;
+  return items.filter(item=>item && byId(item.id)?.inStock && Number.isInteger(item.qty) && item.qty>0 && item.qty<=99)
+    .map(({id,qty})=>({id:Number(id),qty})).sort((a,b)=>a.id-b.id);
+}
+
+function currentQuote(){
+  const items = savedCartItems();
+  const subtotal = items.reduce((total,item)=>total+Math.round(byId(item.id).price*100)*item.qty,0)/100;
+  const shippingFee = shopConfig.shipping[checkout.shipping];
+  const paymentFee = shopConfig.payments.find(p=>p.id===checkout.payment).fee;
+  return {items,subtotal,shippingFee,paymentFee,total:(Math.round(subtotal*100)+Math.round(shippingFee*100)+Math.round(paymentFee*100))/100};
+}
+
+function codLimitMessage(){
+  const action = shopConfig.payments.some(p=>p.id==='transfer') ? 'Zvolte bankovní převod nebo upravte košík.' : 'Upravte prosím košík.';
+  return `Dobírku lze zvolit do ${money(codLimit)} včetně dopravy a poplatku za platbu. ${action}`;
+}
+
+function liveOrderSummary(){
+  const quote = checkout.quote;
+  return `<div class="summary-row"><span>Produkty</span><span>${money(quote.subtotal)}</span></div>
+    <div class="summary-row"><span>Doprava</span><span>${money(quote.shippingFee)}</span></div>
+    <div class="summary-row"><span>Platba</span><span>${money(quote.paymentFee)}</span></div>
+    <div class="summary-row total"><strong>Celkem k úhradě</strong><strong>${money(quote.total)}</strong></div>
+    <div class="order-consent"><p>Prodávající: ${esc(shopConfig.merchantName)}</p>
+      <label><input id="checkout-terms" type="checkbox" required ${checkout.uncertain?'checked disabled':''}>
+      <span>Souhlasím s <a href="${esc(shopConfig.termsUrl)}" target="_blank" rel="noopener">obchodními podmínkami</a>.</span></label>
+      <a href="${esc(shopConfig.privacyUrl)}" target="_blank" rel="noopener">Informace o zpracování osobních údajů</a>
+    </div>
+    <p id="order-status" role="status" aria-live="polite">${checkout.uncertain?esc(unknownOrderMessage()):''}</p>
+    <div class="checkout-actions">
+      <button class="text-link" data-action="checkout-back" ${checkout.uncertain?'disabled':''}>${icon('arrow-left')} Doprava a platba</button>
+      <button class="button button-dark" data-action="checkout-finish" ${!quote.items.length?'disabled':''}>${checkout.uncertain?'Ověřit přijetí objednávky':'Objednávka zavazující k platbě'}</button>
+    </div>`;
+}
+
+function orderBody(){
+  const {firstName,lastName,email,phone,street,city,zip} = checkout.fields;
+  const shipping = checkout.shipping==='address' ? {method:'address',street,city,zip:zip.replace(/\s+/g,'')}
+    : {method:'packeta',pointId:checkout.packetaPoint.id};
+  return {items:checkout.quote.items,contact:{firstName,lastName,email,phone},shipping,payment:checkout.payment,
+    expectedTotal:checkout.quote.total,termsAccepted:true};
+}
+
+async function orderSignature(id,body){
+  const bytes = new TextEncoder().encode(id+'|'+shopConfig.base+'|'+JSON.stringify(body));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+  return Array.from(digest,byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+
+function unknownOrderMessage(){
+  return 'Přijetí objednávky se nepodařilo ověřit. Tlačítkem ověříte stejnou objednávku.'+
+    (previousAttempt ? ' Při dotazu na info@mijoli.com uveďte kód '+previousAttempt.id+'.' : '');
+}
+
+function lockOrderControls(locked){
+  orderBusy = locked;
+  const dialog = $('#checkout-dialog');
+  dialog.setAttribute('aria-busy',String(locked));
+  const submit = $('[data-action="checkout-finish"]',dialog);
+  if(!submit)return;
+  submit.disabled = locked || !checkout.quote?.items.length;
+  submit.textContent = locked ? 'Odesíláme objednávku…' : checkout.uncertain ? 'Ověřit přijetí objednávky' : 'Objednávka zavazující k platbě';
+  $('[data-action="checkout-back"]',dialog).disabled = locked || checkout.uncertain;
+  $('#checkout-terms').disabled = locked || checkout.uncertain;
+}
+
+function knownOrderError(status,result){
+  const code = normalize(result?.code || result?.error?.code || result?.error || '');
+  if(status===409 && /idempot|duplicate|request|identifikator/.test(code))return '';
+  if((status===409 && /price|total|stock|unavailable|cart|cen[auy]|castk|zasob|sklad|platba|polozk/.test(code)) || status===422 || status===400){
+    if(/platba/.test(code))return 'Zvolená platba už není dostupná. Obnovte stránku a vyberte jinou platbu.';
+    if(/point|branch|pickup|vydejni|pobock/.test(code))return 'Zvolené výdejní místo už není dostupné. Vyberte prosím jiné.';
+    if(/price|total|fee|cen[auy]|castk/.test(code))return 'Cena se změnila. Obnovte stránku a zkontrolujte aktuální cenu před novým odesláním.';
+    if(/stock|product|item|cart|produkt|polozk|sklad/.test(code))return 'Některá položka už není dostupná v požadovaném množství. Upravte košík.';
+    return 'Objednávka nebyla přijata. Zkontrolujte prosím údaje a způsob doručení.';
+  }
+  return '';
+}
+
+function validReceipt(receipt,body){
+  if(!receipt || !['string','number'].includes(typeof receipt.orderNumber) || !String(receipt.orderNumber).trim() ||
+     receipt.payment!==body.payment || !validPrice(receipt.total) || !validPrice(receipt.shippingFee) ||
+     !validPrice(receipt.paymentFee) || (receipt.bankInstructions!=null && typeof receipt.bankInstructions!=='string'))return false;
+  return receipt.total===body.expectedTotal && receipt.shippingFee===checkout.quote.shippingFee && receipt.paymentFee===checkout.quote.paymentFee;
+}
+
+function showReceipt(receipt,submittedItems){
+  const current = savedCartItems();
+  const latest = storage.get('mijoli-cart-v1',cart);
+  const unchanged = Array.isArray(latest) && latest.length===submittedItems.length &&
+    submittedItems.every(item=>latest.some(other=>other && Number(other.id)===item.id && other.qty===item.qty));
+  if(unchanged)storage.set('mijoli-cart-v1',[]);
+  cart = unchanged ? [] : current;
+  renderCart();
+  updateCounters();
+  const instructions = receipt.payment==='transfer' && receipt.bankInstructions
+    ? `<h4>Pokyny k platbě</h4><p class="bank-instructions">${esc(receipt.bankInstructions)}</p>` : '';
+  $('#checkout-title').textContent = 'Objednávka přijata';
+  $('#checkout-content').innerHTML = `<div class="checkout-success order-receipt">
+    <div class="success-icon">${icon('check')}</div>
+    <h3>Objednávka č. ${esc(receipt.orderNumber)}</h3><p>Prodávající ${esc(shopConfig.merchantName)}</p>
+    <div class="summary-row"><span>Doprava</span><strong>${money(receipt.shippingFee)}</strong></div>
+    <div class="summary-row"><span>${paymentNames[receipt.payment]}</span><strong>${money(receipt.paymentFee)}</strong></div>
+    <div class="summary-row total"><strong>Celkem k úhradě</strong><strong>${money(receipt.total)}</strong></div>
+    ${instructions}${unchanged?'':'<p>Košík se během objednávání změnil. Ponechali jsme vám jeho aktuální obsah.</p>'}
+    <button class="button button-dark" data-action="continue-shopping">Zpět do obchodu</button></div>`;
+  checkout = newCheckout();
+  focusCheckout();
+}
+
+async function placeOrder(){
+  if(shopMode!=='live' || checkout.step!==3 || orderBusy || !checkout.quote || !$('#checkout-terms').reportValidity())return;
+  const now = savedCartItems();
+  if(!checkout.uncertain && !previousAttempt && JSON.stringify(now)!==JSON.stringify(checkout.quote.items)){
+    checkout.quote = currentQuote();
+    renderCheckout();
+    $('#order-status').textContent = 'Košík se mezitím změnil. Zkontrolujte prosím nové částky a potvrďte podmínky.';
+    return;
+  }
+  if(!checkout.quote.items.length)return;
+  if(checkout.payment==='cod' && checkout.quote.total>codLimit){
+    $('#order-status').textContent = codLimitMessage();
+    return;
+  }
+  if(checkout.quote.items.reduce((sum,item)=>sum+item.qty,0)>99){
+    $('#order-status').textContent = 'V jedné objednávce lze koupit nejvýše 99 kusů. Upravte prosím košík.';
+    return;
+  }
+  lockOrderControls(true);
+  const status = $('#order-status');
+  status.textContent = 'Čekáme na potvrzení objednávky.';
+  const body = checkout.attemptBody || orderBody();
+  try{
+    const id = previousAttempt?.id || crypto.randomUUID();
+    const signature = await orderSignature(id,body);
+    if(previousAttempt && previousAttempt.signature!==signature){
+      status.textContent = 'Předchozí pokus ještě nemá potvrzení. Pro jeho ověření zadejte stejné údaje nebo nám napište na info@mijoli.com s kódem '+id+'.';
+      return;
+    }
+    rememberAttempt({id,signature});
+    checkout.attemptBody = body;
+    checkout.uncertain = true;
+    const response = await fetch(shopConfig.base+'/orders',{method:'POST',credentials:'omit',cache:'no-store',redirect:'error',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({requestId:id,...body}),signal:AbortSignal.timeout(20000)});
+    const result = await response.json().catch(()=>null);
+    if(!response.ok){
+      const error = knownOrderError(response.status,result);
+      if(!error)throw new Error('Unconfirmed');
+      rememberAttempt(null);
+      checkout.attemptBody = null;
+      checkout.uncertain = false;
+      status.textContent = error;
+      return;
+    }
+    if(!validReceipt(result,body))throw new Error('Incomplete receipt');
+    rememberAttempt(null);
+    showReceipt(result,body.items);
+  }catch{
+    status.textContent = checkout.uncertain ? unknownOrderMessage() : 'Odeslání se nezdařilo. Zkuste to prosím znovu.';
+  }finally{
+    lockOrderControls(false);
+  }
+}
+
 function checkoutReview(){
   const fields = checkout.fields;
   const pickup = checkout.shipping==='packeta';
   const destination = pickup ? packetaLocation(checkout.packetaPoint)
     : `${esc(fields.street)}<br>${esc(fields.zip)} ${esc(fields.city)}<br>Česká republika`;
-  const items = cart.map(item=>{
+  const items = (checkout.quote?.items || cart).map(item=>{
     const product = byId(item.id);
     return `<div class="summary-row"><span>${item.qty} × ${esc(product.name)}</span><span>${money(product.price*item.qty)}</span></div>`;
   }).join('');
@@ -384,15 +645,15 @@ function checkoutReview(){
     <p>${esc(fields.firstName)} ${esc(fields.lastName)}<br>${esc(fields.email)} · ${esc(fields.phone)}</p>
   </section>
   <section class="review-payment"><h3 class="checkout-subtitle">Platba</h3>
-    <p>${checkout.payment==='card'?'Platba kartou':'Bankovní převod'}</p>
+    <p>${paymentNames[checkout.payment]}</p>
   </section>
   <div class="review-items">${items}</div>
-  <div class="summary-row"><span>Doprava</span><span>Cena zatím nestanovena</span></div>
+  ${shopConfig ? liveOrderSummary() : `<div class="summary-row"><span>Doprava</span><span>Cena zatím nestanovena</span></div>
   <div class="summary-row total"><strong>Produkty bez dopravy</strong><strong>${money(cartTotal())}</strong></div>
   <div class="checkout-actions">
     <button class="text-link" data-action="checkout-back">${icon('arrow-left')} Doprava a platba</button>
     <button class="button button-dark" data-action="checkout-finish">Dokončit ukázku <span>${icon('check')}</span></button>
-  </div>`;
+  </div>`}`;
 }
 
 function renderCheckout(){
@@ -403,7 +664,7 @@ function renderCheckout(){
   if(checkout.step===1)body = checkoutContact();
   else if(checkout.step===2)body = checkoutDelivery();
   else body = checkoutReview();
-  $('#checkout-content').innerHTML = checkoutProgress()+`<p class="demo-note">${note}</p>`+body;
+  $('#checkout-content').innerHTML = checkoutProgress()+(shopMode==='demo'?`<p class="demo-note">${note}</p>`:'')+body;
   if(checkout.step===2)updateDeliveryMethod();
   $('#checkout-dialog').scrollTop = 0;
   if($('#checkout-dialog').open)focusCheckout();
@@ -413,9 +674,11 @@ function submitCheckout(form){
   for(const field of $$('input[required]:enabled',form)){
     const value = field.value.trim();
     let error = value ? '' : 'Vyplňte prosím toto pole.';
-    if(field.name==='phone' && (!/^\+?[\d\s()-]{9,20}$/.test(value) || value.replace(/\D/g,'').length<9)){
-      error = 'Zadejte telefon s alespoň devíti číslicemi.';
+    if(field.name==='phone' && !/^(?:\+420)?[1-9]\d{8}$/.test(value.replace(/[\s()-]/g,'').replace(/^00/,'+'))){
+      error = 'Zadejte devítimístný český telefon. Předvolbu +420 můžete uvést.';
     }
+    if(field.name==='email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value))error = 'Zkontrolujte e-mailovou adresu.';
+    if(field.name==='street' && !/^(?:.+?\s+)?\d{1,6}[a-z]?(?:\/\d{1,5}[a-z]?)?$/iu.test(value))error = 'Na konec adresy doplňte číslo domu.';
     field.setCustomValidity(error);
     if(!field.reportValidity())return;
     checkout.fields[field.name] = value;
@@ -424,6 +687,14 @@ function submitCheckout(form){
     updatePacketaSelection('Pro pokračování vyberte výdejní místo nebo Z-BOX.');
     $('#packeta-open').focus();
     return;
+  }
+  if(shopConfig && form.id==='checkout-shipping-form'){
+    checkout.quote = currentQuote();
+    if(checkout.payment==='cod' && checkout.quote.total>codLimit){
+      $('#payment-status').textContent = codLimitMessage();
+      $('input[name="payment"]:checked').focus();
+      return;
+    }
   }
   checkout.step = form.id==='checkout-form' ? 2 : 3;
   renderCheckout();
@@ -505,7 +776,7 @@ document.addEventListener('keydown',event=>{
   if(next){event.preventDefault();setApproach(next,true);}
 });
 
-document.addEventListener('click',event=>{const target=event.target.closest('button,a');if(!target)return;if(target.matches('.header nav a')){$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');}if(target.dataset.approach){setApproach(target.dataset.approach);return;}if(target.hasAttribute('data-close')){closeDialog(target);return;}if(target.dataset.filter){setFilter(target.dataset.filter);return;}if(target.dataset.category){setFilter(target.dataset.category);$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');return;}const action=target.dataset.action,id=target.dataset.id;if(!action)return;switch(action){case'finder':openFinder();break;case'finder-back':finder.step=Math.max(1,finder.step-1);renderFinder();break;case'finder-apply':applyFinder();break;case'finder-show-all':finder.preference='all';renderFinder();break;case'home':$$('dialog[open]').forEach(d=>d.close());history.replaceState(null,'',location.pathname+location.search);window.scrollTo({top:0,behavior:scrollBehavior});break;case'browse':browseAll();break;case'search-all':showAllSearchResults();break;case'catalog-clear':case'clear-query':catalogQuery='';if($('#catalog-search'))$('#catalog-search').value='';visibleCount=8;renderProducts();if(action==='catalog-clear')$('#catalog-search')?.focus({preventScroll:true});break;case'clear-category':setFilter('all');break;case'clear-stock':stockOnly=false;visibleCount=8;renderProducts();break;case'clear-sort':$('#sort').value='featured';visibleCount=8;renderProducts();break;case'reset-filters':resetFilters();break;case'view-gallery':case'view-grid':catalogView=action==='view-grid'?'grid':'gallery';storage.set('mijoli-view-v3',catalogView);document.body.dataset.catalogView=catalogView;renderProducts();break;case'filters':showFilters();break;case'filters-reset':$('#filters-form').reset();$('#filters-form').elements['catalog-category'].value='all';$('#filters-form').elements['catalog-sort'].value='featured';break;case'carousel-prev':moveCarousel(-1);break;case'carousel-next':moveCarousel(1);break;case'detail-prev':case'detail-next':{const list=detailCollection,index=list.findIndex(p=>p.id===detailId),next=list[index+(action==='detail-next'?1:-1)];if(next)openProduct(next.id);break;}case'menu':{const nav=$('.header nav');nav.classList.toggle('open');target.setAttribute('aria-expanded',String(nav.classList.contains('open')));break;}case'search':openDialog('search-dialog');$('#search-input').value='';searchProducts();$('#search-input').focus();break;case'favorites':setFilter('favorites');$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'favorite':saveFavorite(id);break;case'product':openProduct(id,target.closest('#featured-products')?[129,81,78,96].map(byId).filter(Boolean):target.closest('#search-results')?searchMatches:target.closest('#cart-content')?cart.map(item=>byId(item.id)).filter(Boolean):null);break;case'add':addToCart(id);break;case'cart':renderCart();openDialog('cart-dialog');break;case'cart-minus':changeQuantity(id,-1);break;case'cart-plus':changeQuantity(id,1);break;case'remove':removeCartItem(id);break;case'detail-minus':detailQty=Math.max(1,detailQty-1);updateDetailQuantity();break;case'detail-plus':detailQty=Math.min(99,detailQty+1);updateDetailQuantity();break;case'detail-add':addToCart(detailId,detailQty);$('#product-dialog').close();openDialog('cart-dialog');break;case'continue-shopping':$$('dialog[open]').forEach(d=>d.close());$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'checkout':if(cart.length){checkout.step=1;renderCheckout();openDialog('checkout-dialog');focusCheckout();}break;case'checkout-back':checkout.step=Math.max(1,checkout.step-1);renderCheckout();break;case'packeta-open':openPacketaMap();break;case'checkout-finish':finishCheckout();break;case'privacy':openDialog('info-dialog');break;case'clear-data':cart=[];favorites=[];persist();renderProducts();renderCart();toast('Košík i oblíbené jsou vymazané.');break;}});
+document.addEventListener('click',event=>{const target=event.target.closest('button,a');if(!target)return;if(target.matches('.header nav a')){$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');}if(target.dataset.approach){setApproach(target.dataset.approach);return;}if(target.hasAttribute('data-close')){closeDialog(target);return;}if(target.dataset.filter){setFilter(target.dataset.filter);return;}if(target.dataset.category){setFilter(target.dataset.category);$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');return;}const action=target.dataset.action,id=target.dataset.id;if(!action)return;switch(action){case'finder':openFinder();break;case'finder-back':finder.step=Math.max(1,finder.step-1);renderFinder();break;case'finder-apply':applyFinder();break;case'finder-show-all':finder.preference='all';renderFinder();break;case'home':$$('dialog[open]').forEach(d=>d.close());history.replaceState(null,'',location.pathname+location.search);window.scrollTo({top:0,behavior:scrollBehavior});break;case'browse':browseAll();break;case'search-all':showAllSearchResults();break;case'catalog-clear':case'clear-query':catalogQuery='';if($('#catalog-search'))$('#catalog-search').value='';visibleCount=8;renderProducts();if(action==='catalog-clear')$('#catalog-search')?.focus({preventScroll:true});break;case'clear-category':setFilter('all');break;case'clear-stock':stockOnly=false;visibleCount=8;renderProducts();break;case'clear-sort':$('#sort').value='featured';visibleCount=8;renderProducts();break;case'reset-filters':resetFilters();break;case'view-gallery':case'view-grid':catalogView=action==='view-grid'?'grid':'gallery';storage.set('mijoli-view-v3',catalogView);document.body.dataset.catalogView=catalogView;renderProducts();break;case'filters':showFilters();break;case'filters-reset':$('#filters-form').reset();$('#filters-form').elements['catalog-category'].value='all';$('#filters-form').elements['catalog-sort'].value='featured';break;case'carousel-prev':moveCarousel(-1);break;case'carousel-next':moveCarousel(1);break;case'detail-prev':case'detail-next':{const list=detailCollection,index=list.findIndex(p=>p.id===detailId),next=list[index+(action==='detail-next'?1:-1)];if(next)openProduct(next.id);break;}case'menu':{const nav=$('.header nav');nav.classList.toggle('open');target.setAttribute('aria-expanded',String(nav.classList.contains('open')));break;}case'search':openDialog('search-dialog');$('#search-input').value='';searchProducts();$('#search-input').focus();break;case'favorites':setFilter('favorites');$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'favorite':saveFavorite(id);break;case'product':openProduct(id,target.closest('#featured-products')?[129,81,78,96].map(byId).filter(Boolean):target.closest('#search-results')?searchMatches:target.closest('#cart-content')?cart.map(item=>byId(item.id)).filter(Boolean):null);break;case'add':addToCart(id);break;case'cart':renderCart();openDialog('cart-dialog');break;case'cart-minus':changeQuantity(id,-1);break;case'cart-plus':changeQuantity(id,1);break;case'remove':removeCartItem(id);break;case'detail-minus':detailQty=Math.max(1,detailQty-1);updateDetailQuantity();break;case'detail-plus':detailQty=Math.min(99,detailQty+1);updateDetailQuantity();break;case'detail-add':addToCart(detailId,detailQty);$('#product-dialog').close();openDialog('cart-dialog');break;case'continue-shopping':$$('dialog[open]').forEach(d=>d.close());$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'checkout':if(cart.length && ['demo','live'].includes(shopMode)){checkout.step=checkout.uncertain?3:1;renderCheckout();openDialog('checkout-dialog');focusCheckout();}break;case'checkout-back':checkout.step=Math.max(1,checkout.step-1);renderCheckout();break;case'packeta-open':openPacketaMap();break;case'checkout-finish':if(shopMode==='live')placeOrder();else if(shopMode==='demo')finishCheckout();break;case'privacy':openDialog('info-dialog');break;case'clear-data':cart=[];favorites=[];persist();renderProducts();renderCart();toast('Košík i oblíbené jsou vymazané.');break;}});
 document.addEventListener('submit',event=>{if(event.target.id==='finder-form'){event.preventDefault();const data=new FormData(event.target);if(finder.step===1)finder.category=data.get('finder-category')||'all';else finder.preference=data.get('finder-preference')||'stock';finder.step=Math.min(3,finder.step+1);renderFinder();return;}if(event.target.id==='filters-form'){event.preventDefault();const data=new FormData(event.target);stockOnly=data.has('stock-only');$('#sort').value=data.get('catalog-sort');setFilter(data.get('catalog-category'));closeDialog(event.target);$('#produkty').scrollIntoView({behavior:scrollBehavior});return;}});
 const checkoutDialog = $('#checkout-dialog');
 checkoutDialog.addEventListener('submit',event=>{
@@ -517,13 +788,15 @@ checkoutDialog.addEventListener('submit',event=>{
 
 checkoutDialog.addEventListener('input',event=>{
   const input = event.target;
-  if(!input.matches('input[required]'))return;
+  if(!input.matches('input[required][name]'))return;
   input.setCustomValidity('');
   checkout.fields[input.name] = input.value;
 });
 
 checkoutDialog.addEventListener('change',event=>{
   const input = event.target;
+  const paymentStatus = $('#payment-status');
+  if(paymentStatus)paymentStatus.textContent = '';
   if(input.name==='shipping'){
     checkout.shipping = input.value;
     updateDeliveryMethod();
@@ -543,5 +816,5 @@ $('#show-more').addEventListener('click',()=>{visibleCount+=8;renderProducts(tru
 $$('dialog').forEach(dialog=>{dialog.addEventListener('click',e=>{if(e.target===dialog){const b=dialog.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)closeDialog(dialog);}});dialog.addEventListener('cancel',event=>{event.preventDefault();closeDialog(dialog);});dialog.addEventListener('close',updateBottomNav);});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');}});
 if('IntersectionObserver'in window&&!matchMedia('(prefers-reduced-motion: reduce)').matches){document.documentElement.classList.add('js-motion');const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entry.isIntersecting){entry.target.classList.add('is-visible');observer.unobserve(entry.target);}}),{threshold:.08});$$('.reveal').forEach(el=>observer.observe(el));}
-async function init(){try{const response=await fetch('products.json?v=2.2.0');if(!response.ok)throw new Error('Catalog unavailable');products=await response.json();cart=cart.filter(i=>byId(i.id)?.inStock&&Number.isFinite(i.qty)&&i.qty>0).map(i=>({id:Number(i.id),qty:Math.min(99,Math.floor(i.qty))}));favorites=[...new Set(favorites.map(Number).filter(id=>byId(id)))];persist();readCatalogUrl();renderFeatured();renderProducts();renderCart();if(['#produkty','#pribeh','#ritual'].includes(location.hash))requestAnimationFrame(()=>$(location.hash)?.scrollIntoView({behavior:'instant'}));}catch(error){$('#products-grid').innerHTML=`<div class="empty-state"><h3>Katalog se nepodařilo načíst.</h3><p>Zkuste obnovit stránku. Produkty najdete také ve stávajícím obchodě.</p><a class="button button-outline" href="https://784006.myshoptet.com/" target="_blank" rel="noopener">Otevřít Mijoli ${icon('arrow-up-right')}</a></div>`;$('#show-more').hidden=true;console.error('Mijoli: katalog nelze načíst.');}}
+async function init(){try{const [response]=await Promise.all([fetch('products.json?v=2.2.0'),loadShopConfig()]);if(!response.ok)throw new Error('Catalog unavailable');products=await response.json();cart=cart.filter(i=>byId(i.id)?.inStock&&Number.isFinite(i.qty)&&i.qty>0).map(i=>({id:Number(i.id),qty:Math.min(99,Math.floor(i.qty))}));favorites=[...new Set(favorites.map(Number).filter(id=>byId(id)))];persist();readCatalogUrl();renderFeatured();renderProducts();renderCart();if(['#produkty','#pribeh','#ritual'].includes(location.hash))requestAnimationFrame(()=>$(location.hash)?.scrollIntoView({behavior:'instant'}));}catch(error){$('#products-grid').innerHTML=`<div class="empty-state"><h3>Katalog se nepodařilo načíst.</h3><p>Zkuste obnovit stránku nebo nám napište na <a href="mailto:info@mijoli.com">info@mijoli.com</a>.</p></div>`;$('#show-more').hidden=true;console.error('Mijoli: katalog nelze načíst.');}}
 init();
