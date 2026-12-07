@@ -191,8 +191,135 @@ function showAllSearchResults(){
 }
 function checkoutProgress(){return `<div class="checkout-progress"><span class="${checkout.step===1?'active':''}">01 · Vaše údaje</span><span class="${checkout.step===2?'active':''}">02 · Doprava & platba</span><span class="${checkout.step===3?'active':''}">03 · Souhrn</span></div>`;}
 function focusCheckout(){const heading=$('#checkout-title');heading.tabIndex=-1;heading.focus({preventScroll:true});}
-function shippingCost(){return checkout.shipping==='address'?99:0;}
-function renderCheckout(){const root=$('#checkout-content');$('#checkout-title').textContent='Už jen malý krok.';const note='<p class="demo-note">Zkušební objednávka. Žádná data se neodesílají, nevzniká objednávka ani platba. Pro vyzkoušení použijte smyšlené údaje.</p>';let body='';if(checkout.step===1){const fields=[['firstName','Jméno','text','given-name'],['lastName','Příjmení','text','family-name'],['email','E-mail','email','email'],['phone','Telefon','tel','tel'],['street','Ulice a číslo domu','text','street-address'],['city','Město','text','address-level2'],['zip','PSČ','text','postal-code']];body=`${note}<form id="checkout-form" class="checkout-form">${fields.map(([key,label,type,auto])=>`<label class="${key==='street'?'full':''}">${label} *<input name="${key}" type="${type}" autocomplete="${auto}" value="${esc(checkout.fields[key]||'')}" required maxlength="${key==='email'?120:80}" ${key==='phone'?'title="Zadejte telefon včetně alespoň 9 číslic"':''} ${key==='zip'?'pattern="[0-9]{3} ?[0-9]{2}" inputmode="numeric" title="Zadejte PSČ ve formátu 123 45"':''}></label>`).join('')}<label>Země<select name="country"><option>Česká republika</option></select></label><button class="button button-dark full" type="submit">Doprava a platba <span>${icon('arrow-right')}</span></button></form>`;}else if(checkout.step===2){body=`${note}<h3 class="checkout-subtitle">Jak by to k vám putovalo?</h3><div class="checkout-options"><label><input type="radio" name="shipping" value="address" ${checkout.shipping==='address'?'checked':''}><span>Kurýr na adresu<small>Ukázková doprava · doručení na zadanou adresu</small></span><b>99 Kč</b></label><label><input type="radio" name="shipping" value="pickup" ${checkout.shipping==='pickup'?'checked':''}><span>Osobní odběr<small>Ukázková možnost · místo se zatím nevybírá</small></span><b>Zdarma</b></label></div><h3 class="checkout-subtitle">Způsob platby</h3><div class="checkout-options"><label><input type="radio" name="payment" value="transfer" ${checkout.payment==='transfer'?'checked':''}><span>Bankovní převod<small>V náhledu nevznikají platební údaje</small></span><b>Zdarma</b></label><label><input type="radio" name="payment" value="card" ${checkout.payment==='card'?'checked':''}><span>Platba kartou<small>Ukázka výběru · žádná karta se nezadává</small></span><b>Zdarma</b></label></div><div class="checkout-actions"><button class="text-link" data-action="checkout-back">${icon('arrow-left')} Vaše údaje</button><button class="button button-dark" data-action="checkout-next">Zkontrolovat objednávku <span>${icon('arrow-right')}</span></button></div>`;}else{const f=checkout.fields;body=`${note}<div class="review-address"><strong>${esc(f.firstName)} ${esc(f.lastName)}</strong><br>${esc(f.street)}, ${esc(f.zip)} ${esc(f.city)}<br>${esc(f.email)} · ${esc(f.phone)}<br><br>${checkout.shipping==='address'?'Kurýr na adresu':'Osobní odběr (ukázka)'} · ${checkout.payment==='card'?'Platba kartou (ukázka)':'Bankovní převod (ukázka)'}</div><div class="review-items">${cart.map(i=>`<div class="summary-row"><span>${i.qty} × ${esc(byId(i.id).name)}</span><span>${money(byId(i.id).price*i.qty)}</span></div>`).join('')}</div><div class="summary-row"><span>Doprava (ukázková cena)</span><span>${money(shippingCost())}</span></div><div class="summary-row total"><strong>Celkem v náhledu</strong><strong>${money(cartTotal()+shippingCost())}</strong></div><div class="checkout-actions"><button class="text-link" data-action="checkout-back">${icon('arrow-left')} Doprava a platba</button><button class="button button-dark" data-action="checkout-finish">Dokončit ukázku <span>${icon('check')}</span></button></div>`;}root.innerHTML=checkoutProgress()+body;$('#checkout-dialog').scrollTop=0;if($('#checkout-dialog').open)focusCheckout();}
+const packetaPrice = null;
+const packetaVendors = [{country:'cz'}, {country:'cz', group:'zbox'}];
+let packetaLoader;
+let packetaMapActive = false;
+
+function shippingCost(){
+  if(checkout.shipping==='packeta')return packetaPrice;
+  return checkout.shipping==='address'?99:0;
+}
+
+function packetaLocation(point){
+  const address = [point.street, [point.zip, point.city].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  return address && address!==point.name ? `${esc(point.name)}<br>${esc(address)}` : esc(point.name);
+}
+
+function readPacketaPoint(point){
+  const text = value => typeof value==='string' ? value.trim() : '';
+  if(!point || point.error || !/^[1-9]\d*$/.test(String(point.id)) || !text(point.name) ||
+     text(point.country).toLowerCase()!=='cz' || point.carrierId ||
+     (point.group && point.group!=='zbox')) return null;
+  return {id:String(point.id), name:text(point.name), street:text(point.street),
+    city:text(point.city), zip:text(point.zip), country:'cz', group:point.group || ''};
+}
+
+function updatePacketaSelection(message=''){
+  const box = $('#packeta-selection');
+  if(!box)return;
+  box.hidden = checkout.shipping!=='packeta';
+  const point = checkout.packetaPoint;
+  $('#packeta-selected').innerHTML = point ? packetaLocation(point) : '';
+  $('#packeta-status').textContent = message;
+  $('#packeta-open').textContent = point ? 'Změnit výdejní místo' : 'Vybrat výdejní místo';
+}
+
+function loadPacketaWidget(){
+  if(window.Packeta?.Widget?.pick)return Promise.resolve(window.Packeta.Widget);
+  if(packetaLoader)return packetaLoader;
+  packetaLoader = new Promise((resolve,reject)=>{
+    const script = document.createElement('script');
+    const fail = ()=>{
+      clearTimeout(timeout);
+      script.remove();
+      packetaLoader = null;
+      reject(new Error('Packeta widget unavailable'));
+    };
+    const timeout = setTimeout(fail,15000);
+    script.src = 'https://widget.packeta.com/v6/www/js/library.js';
+    script.onload = ()=>{
+      clearTimeout(timeout);
+      if(window.Packeta?.Widget?.pick)resolve(window.Packeta.Widget);
+      else fail();
+    };
+    script.onerror = fail;
+    document.head.appendChild(script);
+  });
+  return packetaLoader;
+}
+
+async function openPacketaMap(){
+  const key = $('meta[name="packeta-widget-key"]')?.content.trim();
+  if(!key){
+    updatePacketaSelection('Výběr míst momentálně není dostupný. Zvolte prosím jiný způsob dopravy.');
+    return;
+  }
+  const dialog = $('#packeta-dialog');
+  dialog._opener = $('#packeta-open');
+  dialog.showModal();
+  if(packetaMapActive)return;
+  $('#packeta-map-status').textContent = 'Načítáme mapu výdejních míst…';
+  try{
+    const widget = await loadPacketaWidget();
+    if(!dialog.open || packetaMapActive)return;
+    packetaMapActive = true;
+    const options = {country:'cz', language:'cs', vendors:packetaVendors};
+    if(packetaPrice!==null){
+      options.defaultPrice = packetaPrice;
+      options.defaultCurrency = 'CZK';
+    }
+    widget.pick(key,point=>{
+      packetaMapActive = false;
+      const current = dialog.open && checkout.shipping==='packeta' && checkout.step===2;
+      if(!current)return;
+      dialog.close();
+      const selected = readPacketaPoint(point);
+      if(selected)checkout.packetaPoint = selected;
+      updatePacketaSelection(point && !selected ? 'Toto místo nelze použít. Vyberte prosím jiné místo.' : '');
+      $('#packeta-open')?.focus();
+    }, options, $('#packeta-map'));
+  }catch{
+    packetaMapActive = false;
+    if(!dialog.open)return;
+    dialog.close();
+    updatePacketaSelection('Mapu se nepodařilo načíst. Zkuste výběr otevřít znovu.');
+    $('#packeta-open')?.focus();
+  }
+}
+
+const packetaMap = $('#packeta-map');
+new MutationObserver(()=>{
+  const frame = $('iframe',packetaMap);
+  if(!frame)return;
+  frame.title = 'Mapa výdejních míst a Z-BOXů Zásilkovny';
+  $('#packeta-map-status').textContent = '';
+  if(!$('#packeta-dialog').open)window.Packeta?.Widget?.close();
+}).observe(packetaMap,{childList:true});
+$('#packeta-dialog').addEventListener('close',()=>{
+  if(!$('#packeta-dialog').open && $('iframe',packetaMap))window.Packeta?.Widget?.close();
+});
+
+function reviewCheckout(){
+  if(checkout.shipping==='packeta' && !checkout.packetaPoint){
+    updatePacketaSelection('Pro pokračování vyberte výdejní místo nebo Z-BOX.');
+    $('#packeta-open').focus();
+    return;
+  }
+  checkout.step=3;
+  renderCheckout();
+}
+function renderCheckout(){const root=$('#checkout-content');$('#checkout-title').textContent='Už jen malý krok.';const note='<p class="demo-note">Pokladnu si můžete vyzkoušet se smyšlenými údaji. Dokončením ukázky nevzniká objednávka ani platba.</p>';let body='';if(checkout.step===1){const fields=[['firstName','Jméno','text','given-name'],['lastName','Příjmení','text','family-name'],['email','E-mail','email','email'],['phone','Telefon','tel','tel'],['street','Ulice a číslo domu','text','street-address'],['city','Město','text','address-level2'],['zip','PSČ','text','postal-code']];body=`${note}<form id="checkout-form" class="checkout-form">${fields.map(([key,label,type,auto])=>`<label class="${key==='street'?'full':''}">${label} *<input name="${key}" type="${type}" autocomplete="${auto}" value="${esc(checkout.fields[key]||'')}" required maxlength="${key==='email'?120:80}" ${key==='phone'?'title="Zadejte telefon včetně alespoň 9 číslic"':''} ${key==='zip'?'pattern="[0-9]{3} ?[0-9]{2}" inputmode="numeric" title="Zadejte PSČ ve formátu 123 45"':''}></label>`).join('')}<label>Země<select name="country"><option>Česká republika</option></select></label><button class="button button-dark full" type="submit">Doprava a platba <span>${icon('arrow-right')}</span></button></form>`;}else if(checkout.step===2){body=`${note}<h3 class="checkout-subtitle">Jak by to k vám putovalo?</h3><div class="checkout-options"><label><input type="radio" name="shipping" value="address" ${checkout.shipping==='address'?'checked':''}><span>Kurýr na adresu<small>Ukázková doprava · doručení na zadanou adresu</small></span><b>99 Kč</b></label><label><input type="radio" name="shipping" value="pickup" ${checkout.shipping==='pickup'?'checked':''}><span>Osobní odběr<small>Ukázková možnost · místo se zatím nevybírá</small></span><b>Zdarma</b></label><label><input type="radio" name="shipping" value="packeta" ${checkout.shipping==='packeta'?'checked':''} aria-controls="packeta-selection"><span>Zásilkovna<small>Výdejní místa a Z-BOXy v Česku</small></span>${packetaPrice===null?'':`<b>${money(packetaPrice)}</b>`}</label></div>
+  <div id="packeta-selection" class="packeta-selection" ${checkout.shipping==='packeta'?'':'hidden'}>
+    <p id="packeta-selected"></p>
+    <p>${packetaPrice===null?'Cena dopravy zatím není stanovena. ':''}Mapu výdejních míst poskytuje Zásilkovna.</p>
+    <button id="packeta-open" class="button button-outline" data-action="packeta-open" aria-haspopup="dialog" aria-controls="packeta-dialog">Vybrat výdejní místo</button>
+    <p id="packeta-status" role="status"></p>
+  </div><h3 class="checkout-subtitle">Způsob platby</h3><div class="checkout-options"><label><input type="radio" name="payment" value="transfer" ${checkout.payment==='transfer'?'checked':''}><span>Bankovní převod<small>V náhledu nevznikají platební údaje</small></span><b>Zdarma</b></label><label><input type="radio" name="payment" value="card" ${checkout.payment==='card'?'checked':''}><span>Platba kartou<small>Ukázka výběru · žádná karta se nezadává</small></span><b>Zdarma</b></label></div><div class="checkout-actions"><button class="text-link" data-action="checkout-back">${icon('arrow-left')} Vaše údaje</button><button class="button button-dark" data-action="checkout-next">Zkontrolovat objednávku <span>${icon('arrow-right')}</span></button></div>`;}else{const f=checkout.fields;
+  const delivery = checkout.shipping==='packeta' ? `<strong>Zásilkovna</strong><br>${packetaLocation(checkout.packetaPoint)}`
+    : checkout.shipping==='address'?'Kurýr na adresu':'Osobní odběr (ukázka)';
+  const deliveryCost = shippingCost();
+  body=`${note}<div class="review-address"><strong>${esc(f.firstName)} ${esc(f.lastName)}</strong><br>${esc(f.street)}, ${esc(f.zip)} ${esc(f.city)}<br>${esc(f.email)} · ${esc(f.phone)}<br><br>${delivery}<br>${checkout.payment==='card'?'Platba kartou (ukázka)':'Bankovní převod (ukázka)'}</div><div class="review-items">${cart.map(i=>`<div class="summary-row"><span>${i.qty} × ${esc(byId(i.id).name)}</span><span>${money(byId(i.id).price*i.qty)}</span></div>`).join('')}</div><div class="summary-row"><span>${checkout.shipping==='packeta'?'Zásilkovna':'Doprava (ukázková cena)'}</span><span>${deliveryCost===null?'Cena zatím nestanovena':money(deliveryCost)}</span></div><div class="summary-row total"><strong>${deliveryCost===null?'Produkty bez dopravy':'Celkem v náhledu'}</strong><strong>${money(cartTotal()+(deliveryCost??0))}</strong></div><div class="checkout-actions"><button class="text-link" data-action="checkout-back">${icon('arrow-left')} Doprava a platba</button><button class="button button-dark" data-action="checkout-finish">Dokončit ukázku <span>${icon('check')}</span></button></div>`;}root.innerHTML=checkoutProgress()+body;updatePacketaSelection();$('#checkout-dialog').scrollTop=0;if($('#checkout-dialog').open)focusCheckout();}
 function finishCheckout(){if(!cart.length)return;$('#checkout-title').textContent='Váš rituál je připravený.';$('#checkout-content').innerHTML=`<div class="checkout-success"><div class="success-icon">${icon('check')}</div><p class="eyebrow">UKÁZKA DOKONČENA</p><h3>Takto by začal<br>váš příběh s Mijoli.</h3><p>Prošli jste celou objednávkou.<br>Žádná objednávka nebyla odeslána a nic se neplatilo.<br>Košík jsme vám ponechali pro další prohlížení.</p><button class="button button-dark" data-action="continue-shopping">Zpátky k objevování <span>${icon('arrow-up-right')}</span></button></div>`;checkout={step:1,fields:{country:'Česká republika'},shipping:'address',payment:'transfer'};const heading=$('.checkout-success h3');heading.tabIndex=-1;heading.focus({preventScroll:true});}
 
 function updateBottomNav(){
@@ -270,9 +397,9 @@ document.addEventListener('keydown',event=>{
   if(next){event.preventDefault();setApproach(next,true);}
 });
 
-document.addEventListener('click',event=>{const target=event.target.closest('button,a');if(!target)return;if(target.matches('.header nav a')){$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');}if(target.dataset.approach){setApproach(target.dataset.approach);return;}if(target.hasAttribute('data-close')){closeDialog(target);return;}if(target.dataset.filter){setFilter(target.dataset.filter);return;}if(target.dataset.category){setFilter(target.dataset.category);$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');return;}const action=target.dataset.action,id=target.dataset.id;if(!action)return;switch(action){case'finder':openFinder();break;case'finder-back':finder.step=Math.max(1,finder.step-1);renderFinder();break;case'finder-apply':applyFinder();break;case'finder-show-all':finder.preference='all';renderFinder();break;case'home':$$('dialog[open]').forEach(d=>d.close());history.replaceState(null,'',location.pathname+location.search);window.scrollTo({top:0,behavior:scrollBehavior});break;case'browse':browseAll();break;case'search-all':showAllSearchResults();break;case'catalog-clear':case'clear-query':catalogQuery='';if($('#catalog-search'))$('#catalog-search').value='';visibleCount=8;renderProducts();if(action==='catalog-clear')$('#catalog-search')?.focus({preventScroll:true});break;case'clear-category':setFilter('all');break;case'clear-stock':stockOnly=false;visibleCount=8;renderProducts();break;case'clear-sort':$('#sort').value='featured';visibleCount=8;renderProducts();break;case'reset-filters':resetFilters();break;case'view-gallery':case'view-grid':catalogView=action==='view-grid'?'grid':'gallery';storage.set('mijoli-view-v3',catalogView);document.body.dataset.catalogView=catalogView;renderProducts();break;case'filters':showFilters();break;case'filters-reset':$('#filters-form').reset();$('#filters-form').elements['catalog-category'].value='all';$('#filters-form').elements['catalog-sort'].value='featured';break;case'carousel-prev':moveCarousel(-1);break;case'carousel-next':moveCarousel(1);break;case'detail-prev':case'detail-next':{const list=detailCollection,index=list.findIndex(p=>p.id===detailId),next=list[index+(action==='detail-next'?1:-1)];if(next)openProduct(next.id);break;}case'menu':{const nav=$('.header nav');nav.classList.toggle('open');target.setAttribute('aria-expanded',String(nav.classList.contains('open')));break;}case'search':openDialog('search-dialog');$('#search-input').value='';searchProducts();$('#search-input').focus();break;case'favorites':setFilter('favorites');$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'favorite':saveFavorite(id);break;case'product':openProduct(id,target.closest('#featured-products')?[129,81,78,96].map(byId).filter(Boolean):target.closest('#search-results')?searchMatches:target.closest('#cart-content')?cart.map(item=>byId(item.id)).filter(Boolean):null);break;case'add':addToCart(id);break;case'cart':renderCart();openDialog('cart-dialog');break;case'cart-minus':changeQuantity(id,-1);break;case'cart-plus':changeQuantity(id,1);break;case'remove':removeCartItem(id);break;case'detail-minus':detailQty=Math.max(1,detailQty-1);updateDetailQuantity();break;case'detail-plus':detailQty=Math.min(99,detailQty+1);updateDetailQuantity();break;case'detail-add':addToCart(detailId,detailQty);$('#product-dialog').close();openDialog('cart-dialog');break;case'continue-shopping':$$('dialog[open]').forEach(d=>d.close());$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'checkout':if(cart.length){checkout.step=1;renderCheckout();openDialog('checkout-dialog');focusCheckout();}break;case'checkout-back':checkout.step=Math.max(1,checkout.step-1);renderCheckout();break;case'checkout-next':checkout.shipping=$('input[name=shipping]:checked').value;checkout.payment=$('input[name=payment]:checked').value;checkout.step=3;renderCheckout();break;case'checkout-finish':finishCheckout();break;case'privacy':openDialog('info-dialog');break;case'clear-data':cart=[];favorites=[];persist();renderProducts();renderCart();toast('Košík i oblíbené jsou vymazané.');break;}});
+document.addEventListener('click',event=>{const target=event.target.closest('button,a');if(!target)return;if(target.matches('.header nav a')){$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');}if(target.dataset.approach){setApproach(target.dataset.approach);return;}if(target.hasAttribute('data-close')){closeDialog(target);return;}if(target.dataset.filter){setFilter(target.dataset.filter);return;}if(target.dataset.category){setFilter(target.dataset.category);$('.header nav').classList.remove('open');$('.menu-button').setAttribute('aria-expanded','false');return;}const action=target.dataset.action,id=target.dataset.id;if(!action)return;switch(action){case'finder':openFinder();break;case'finder-back':finder.step=Math.max(1,finder.step-1);renderFinder();break;case'finder-apply':applyFinder();break;case'finder-show-all':finder.preference='all';renderFinder();break;case'home':$$('dialog[open]').forEach(d=>d.close());history.replaceState(null,'',location.pathname+location.search);window.scrollTo({top:0,behavior:scrollBehavior});break;case'browse':browseAll();break;case'search-all':showAllSearchResults();break;case'catalog-clear':case'clear-query':catalogQuery='';if($('#catalog-search'))$('#catalog-search').value='';visibleCount=8;renderProducts();if(action==='catalog-clear')$('#catalog-search')?.focus({preventScroll:true});break;case'clear-category':setFilter('all');break;case'clear-stock':stockOnly=false;visibleCount=8;renderProducts();break;case'clear-sort':$('#sort').value='featured';visibleCount=8;renderProducts();break;case'reset-filters':resetFilters();break;case'view-gallery':case'view-grid':catalogView=action==='view-grid'?'grid':'gallery';storage.set('mijoli-view-v3',catalogView);document.body.dataset.catalogView=catalogView;renderProducts();break;case'filters':showFilters();break;case'filters-reset':$('#filters-form').reset();$('#filters-form').elements['catalog-category'].value='all';$('#filters-form').elements['catalog-sort'].value='featured';break;case'carousel-prev':moveCarousel(-1);break;case'carousel-next':moveCarousel(1);break;case'detail-prev':case'detail-next':{const list=detailCollection,index=list.findIndex(p=>p.id===detailId),next=list[index+(action==='detail-next'?1:-1)];if(next)openProduct(next.id);break;}case'menu':{const nav=$('.header nav');nav.classList.toggle('open');target.setAttribute('aria-expanded',String(nav.classList.contains('open')));break;}case'search':openDialog('search-dialog');$('#search-input').value='';searchProducts();$('#search-input').focus();break;case'favorites':setFilter('favorites');$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'favorite':saveFavorite(id);break;case'product':openProduct(id,target.closest('#featured-products')?[129,81,78,96].map(byId).filter(Boolean):target.closest('#search-results')?searchMatches:target.closest('#cart-content')?cart.map(item=>byId(item.id)).filter(Boolean):null);break;case'add':addToCart(id);break;case'cart':renderCart();openDialog('cart-dialog');break;case'cart-minus':changeQuantity(id,-1);break;case'cart-plus':changeQuantity(id,1);break;case'remove':removeCartItem(id);break;case'detail-minus':detailQty=Math.max(1,detailQty-1);updateDetailQuantity();break;case'detail-plus':detailQty=Math.min(99,detailQty+1);updateDetailQuantity();break;case'detail-add':addToCart(detailId,detailQty);$('#product-dialog').close();openDialog('cart-dialog');break;case'continue-shopping':$$('dialog[open]').forEach(d=>d.close());$('#produkty').scrollIntoView({behavior:scrollBehavior});break;case'checkout':if(cart.length){checkout.step=1;renderCheckout();openDialog('checkout-dialog');focusCheckout();}break;case'checkout-back':checkout.step=Math.max(1,checkout.step-1);renderCheckout();break;case'packeta-open':openPacketaMap();break;case'checkout-next':reviewCheckout();break;case'checkout-finish':finishCheckout();break;case'privacy':openDialog('info-dialog');break;case'clear-data':cart=[];favorites=[];persist();renderProducts();renderCart();toast('Košík i oblíbené jsou vymazané.');break;}});
 document.addEventListener('submit',event=>{if(event.target.id==='finder-form'){event.preventDefault();const data=new FormData(event.target);if(finder.step===1)finder.category=data.get('finder-category')||'all';else finder.preference=data.get('finder-preference')||'stock';finder.step=Math.min(3,finder.step+1);renderFinder();return;}if(event.target.id==='filters-form'){event.preventDefault();const data=new FormData(event.target);stockOnly=data.has('stock-only');$('#sort').value=data.get('catalog-sort');setFilter(data.get('catalog-category'));closeDialog(event.target);$('#produkty').scrollIntoView({behavior:scrollBehavior});return;}if(event.target.id!=='checkout-form')return;event.preventDefault();const data=Object.fromEntries(new FormData(event.target));const empty=$$('input[required]',event.target).find(i=>!i.value.trim());if(empty){empty.setCustomValidity('Vyplňte prosím toto pole.');empty.reportValidity();empty.addEventListener('input',()=>empty.setCustomValidity(''),{once:true});return;}if(!/^\+?[\d\s()-]{9,20}$/.test(data.phone)||(data.phone.match(/\d/g)||[]).length<9){const phone=$('input[name=phone]',event.target);phone.setCustomValidity('Telefon musí obsahovat alespoň 9 číslic.');phone.reportValidity();phone.addEventListener('input',()=>phone.setCustomValidity(''),{once:true});return;}checkout.fields=data;checkout.step=2;renderCheckout();});
-document.addEventListener('change',event=>{if(event.target.name==='shipping')checkout.shipping=event.target.value;if(event.target.name==='payment')checkout.payment=event.target.value;});
+document.addEventListener('change',event=>{if(event.target.name==='shipping'){checkout.shipping=event.target.value;if(checkout.shipping!=='packeta')checkout.packetaPoint=null;updatePacketaSelection();}if(event.target.name==='payment')checkout.payment=event.target.value;});
 let railFrame,navFrame;
 $('#products-grid').addEventListener('scroll',()=>{cancelAnimationFrame(railFrame);railFrame=requestAnimationFrame(updateCarousel);},{passive:true});
 window.addEventListener('scroll',()=>{cancelAnimationFrame(navFrame);navFrame=requestAnimationFrame(updateBottomNav);},{passive:true});

@@ -289,3 +289,16 @@ body { font-size:var(--text-md); font-optical-sizing:auto; }
 @media(max-width:360px) { .search-result { display:grid; } }
 
 .view-switch .icon-button.active { background:var(--forest); color:var(--snow); }
+
+.packeta-selection { margin:0 0 var(--space-6); }
+.packeta-selection p,.packeta-map-status { margin:0 0 var(--space-3); font-size:var(--text-sm); line-height:1.5; }
+.packeta-selection p:empty,.packeta-map-status:empty { display:none; }
+#packeta-status:not(:empty) { margin:var(--space-3) 0 0; }
+.packeta-map-dialog { width:min(960px,96vw); max-height:94dvh; padding:var(--space-4); }
+.packeta-map-dialog .dialog-heading { margin-bottom:var(--space-3); }
+.packeta-map-dialog .dialog-heading h2 { font-size:clamp(1.25rem,3vw,2rem); }
+.packeta-map-host { width:100%; height:min(72vh,640px); height:min(72dvh,640px); }
+@media(max-width:600px) {
+  .packeta-map-dialog { width:100%; max-width:100%; height:100dvh; max-height:100dvh; margin:0; border-radius:0; }
+  .packeta-map-host { height:calc(100dvh - 7rem - env(safe-area-inset-bottom)); }
+}
