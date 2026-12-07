@@ -8,7 +8,7 @@ The custom domain was connected and verified over HTTPS on 2 November 2026. Both
 
 This is a design preview. Checkout does not submit orders or process payments. Product prices and availability are a snapshot of the source catalog, not a live inventory feed.
 
-The custom checkout on `www.mijoli.com` offers Czech Zásilkovna pickup points and Z-BOXes. Choosing a location opens [Packeta’s official widget](https://docs.packeta.com/docs/pudo-delivery/widget/). It uses the public `packeta-widget-key` in `dist/index.html`. The checkout keeps the branch ID and address in memory for the order review. The customer shipping price is configured in `dist/app.js` (`packetaPrice`). When it is unset, the review shows the product subtotal and marks the shipping price as pending.
+The custom checkout on `www.mijoli.com` offers two Zásilkovna services in the Czech Republic. Home delivery collects a street address, city and postcode. For pickup points and Z-BOXes the customer chooses a destination in [Packeta’s official widget](https://docs.packeta.com/docs/pudo-delivery/widget/), using the public `packeta-widget-key` in `dist/index.html`. The selected destination stays in memory for the order review. Both services show the product subtotal while customer shipping prices are pending. The cart and checkout use [Zásilkovna’s official Czech logo](https://www.zasilkovna.cz/pro-media).
 
 ## Run locally
 
